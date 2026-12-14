@@ -2,6 +2,39 @@
     <h1>Changelog - Cybersalt Remove Sample Data</h1>
 
     <div class="version">
+        <h2>🚀 Version 1.2.0 <span class="version-badge">December 14, 2026</span></h2>
+
+        <p>Security and safety release from an independent code review. Please update.</p>
+        <h3>🔒 Security</h3>
+        <ul>
+            <li><strong>Security hardening</strong> of the removal request and of the activity-log actions: stricter request verification, and permission checks on clearing the log, the Browse items page and the dashboard counts.</li>
+        </ul>
+        <h3>🔒 Safety</h3>
+        <ul>
+            <li><strong>Multilingual: a site's own language menus could be removed.</strong> Any menu whose type started with <code>mainmenu-</code> was treated as sample data, with all its items (including each language's home page) ticked. A menu now has to be exactly <code>mainmenu-&lt;language&gt;</code> with the title "Main Menu (xx-XX)", only the home page and All Categories items the plugin creates count as sample data, and anything else in the menu is marked Edited.</li>
+            <li><strong>Multilingual: categories and articles were matched by name pattern alone.</strong> Any category or article ending in " (xx-xx)" was listed. Now only the category a sample language home page links to, and the articles in it, are looked at.</li>
+            <li><strong>Multilingual: the Language Filter switch started on.</strong> It now starts on only when everything the scan found is untouched sample data. While the filter stays on, each language's home page (and the category it shows) is kept, because every content language needs one.</li>
+            <li><strong>Blog: ordinary modules on sites without sample data were listed.</strong> A site's own "Search", "Image" or "Latest Posts" module was listed as untouched sample data even on a site that never installed it. Blog detection now only runs when the sample menus or sample categories are there, and a module must also sit in the template position the plugin uses.</li>
+            <li><strong>Blog: the "About the Author" field.</strong> Removing it deleted its value on every article. A field that has values on your own articles, and a field group that holds your own fields, are now marked Edited and kept.</li>
+            <li><strong>Your home page could be removed or broken.</strong> A sample menu item you had made the home page was listed for removal, and a kept menu item (home page included) could be left pointing at a deleted category or article. The home page is now never removed, and an article or category that a remaining menu item links to is kept.</li>
+            <li><strong>Kept menu items and tags could be orphaned.</strong> Removing a sample menu item or tag that still had one of your own items below it left that item pointing at a parent that no longer existed. The parent is now kept. A menu module is kept while the menu it shows is kept.</li>
+            <li><strong>Modules set to "On all pages except" a sample page disappeared.</strong> Removing the sample menu item also removed the module's exception row, which left the module with no page assignment at all, so it showed nowhere. Those rows are now left in place, as Joomla does itself.</li>
+            <li><strong>Menus and alias items you keep stay complete.</strong> A menu that one of your menu modules still shows is kept, and a menu item that one of your alias items points to is kept.</li>
+            <li><strong>Default workflow.</strong> A sample workflow you had made the site default is never removed. Workflow stages and transitions are now removed together with their workflow, never on their own.</li>
+            <li><strong>A failed removal could leave things half done.</strong> The whole removal now runs in one database transaction. If anything fails, it is rolled back and the site is left exactly as it was.</li>
+            <li><strong>Articles in a sample category created long after the sample data</strong>, or sitting in a sample category whose title you changed, are now marked Edited.</li>
+        </ul>
+        <h3>🐛 Fixes</h3>
+        <ul>
+            <li>Removal now also clears the version history, ratings and Smart Search index entries of removed items, and empties the plugin, module and menu caches so a disabled Language Filter or a removed module takes effect at once.</li>
+            <li>Categories are removed deepest first, so a ticked parent category is not left behind because its ticked child had not been removed yet.</li>
+            <li>The scan page's workflow stage and transition rows now follow their workflow's tick, and the confirmation messages can be translated.</li>
+            <li>The main menu module republished after a multilingual removal is now the one showing your "All languages" home page, not just the first unpublished menu module in that position.</li>
+            <li>The nested-set rebuild uses each tree's own root, log labels are cut safely on multi-byte characters, and the CSV export no longer triggers a PHP 8.4 deprecation notice.</li>
+        </ul>
+    </div>
+
+    <div class="version">
         <h2>🚀 Version 1.1.0 <span class="version-badge">October 20, 2026</span></h2>
 
         <p>Safety release. On a test site with the Blog sample data plus a few items of the site's own, 1.0.1 with its default ticks removed the site's own "About" article, a "Search" module, a menu item, a reused tag, and the category under one of the site's articles. 1.1.0 keeps all of them and removes only the sample data.</p>

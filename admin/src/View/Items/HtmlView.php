@@ -26,6 +26,9 @@ class HtmlView extends BaseHtmlView
 
     public function display($tpl = null)
     {
+        // This list runs the same detection as the scan page.
+        \Cybersalt\Component\Removesampledata\Administrator\Helper\PermissionHelper::requireScan();
+
         /** @var \Cybersalt\Component\Removesampledata\Administrator\Model\ItemsModel $model */
         $model               = $this->getModel();
         $this->items         = $model->getItems();

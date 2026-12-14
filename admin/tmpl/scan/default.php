@@ -87,6 +87,8 @@ foreach ($detected as $group => $items) {
             'edited'       => !empty($item['edited']),
             'edit_reasons' => $item['edit_reasons'] ?? [],
             'edit_url'     => EditUrlHelper::for($type, (int) $item['id'], $extrasFor($group, $item)),
+            // Workflow rows carry their own id, stage/transition rows their workflow's.
+            'workflow'     => $group === 'workflows' ? (int) $item['id'] : (int) ($item['workflow_id'] ?? 0),
             'detail_bits'  => array_filter([
                 'alias'    => $item['alias']    ?? null,
                 'menutype' => $item['menutype'] ?? null,
@@ -168,7 +170,7 @@ usort($presentTitles, fn ($a, $b) => strcmp(mb_strtolower($a), mb_strtolower($b)
                                    role="switch"
                                    name="disable_languagefilter"
                                    value="1"
-                                   <?php echo $lf['enabled'] ? 'checked' : ''; ?>>
+                                   <?php echo !empty($lf['suggest_disable']) ? 'checked' : ''; ?>>
                             <label class="form-check-label"><?php echo Text::_('COM_REMOVESAMPLEDATA_SIDE_LANGUAGEFILTER_DISABLE'); ?></label>
                         </div>
                     </li>
@@ -262,14 +264,25 @@ usort($presentTitles, fn ($a, $b) => strcmp(mb_strtolower($a), mb_strtolower($b)
                         <tr class="rsd-row<?php echo $row['edited'] ? ' rsd-row-edited' : ''; ?>"
                             data-type="<?php echo $this->escape($row['type']); ?>"
                             data-status="<?php echo $row['edited'] ? 'edited' : 'pristine'; ?>"
-                            data-title="<?php echo $this->escape($row['title']); ?>">
+                            data-title="<?php echo $this->escape($row['title']); ?>"
+                            data-workflow="<?php echo (int) $row['workflow']; ?>">
                             <td>
+                                <?php if (in_array($row['group'], ['workflow_stages', 'workflow_transitions'], true)) : ?>
+                                <?php // Removed together with their workflow; shown for information only. ?>
+                                <input type="checkbox"
+                                       class="form-check-input"
+                                       disabled
+                                       <?php echo $row['edited'] ? '' : 'checked'; ?>
+                                       title="<?php echo $this->escape(Text::_('COM_REMOVESAMPLEDATA_FOLLOWS_WORKFLOW')); ?>"
+                                       aria-label="<?php echo $this->escape(Text::_('COM_REMOVESAMPLEDATA_FOLLOWS_WORKFLOW')); ?>">
+                                <?php else : ?>
                                 <input type="checkbox"
                                        class="form-check-input rsd-remove"
                                        name="remove[<?php echo $this->escape($row['group']); ?>][]"
                                        value="<?php echo (int) $row['id']; ?>"
                                        <?php echo $row['edited'] ? '' : 'checked'; ?>
                                        aria-label="<?php echo $this->escape(Text::_('COM_REMOVESAMPLEDATA_COL_REMOVE')); ?>">
+                                <?php endif; ?>
                             </td>
                             <td>
                                 <span class="badge bg-secondary"><?php echo $this->escape($typeLabel); ?></span>

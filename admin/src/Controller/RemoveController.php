@@ -28,74 +28,18 @@ class RemoveController extends BaseController
     }
 
     /**
-     * Validates this submission against CSRF, with a fallback so a stale Joomla
-     * token (session rotated mid-page, Remember-Me re-auth, edge-cached form
-     * with a token from a since-rotated session, etc.) doesn't lock the user
-     * out of a destructive operation they explicitly confirmed.
-     *
-     * Tier 1 (strict): Joomla's standard form token. If valid, return.
-     * Tier 2 (fallback): Origin or Referer header points at this site's host.
-     *   Browsers strip those on cross-origin POST, so an attacker on another
-     *   domain cannot forge them — defence is preserved.
+     * A removal only runs from a POST carrying Joomla's form token. The scan
+     * page fetches a fresh token right before it submits (see admin.js), so a
+     * rotated session does not lock the user out. Before 1.2.0 a same-host
+     * Origin/Referer was accepted in place of the token, which let a link or
+     * image on the site itself start a removal.
      */
     private function verifySubmission(): void
     {
-        // Tier 1: Joomla's standard CSRF token (validates against the live
-        // session). If valid, return.
-        $session   = $this->app->getSession();
-        $formToken = $session->getFormToken();
-        $input     = $this->app->getInput();
-
-        if ($input->get($formToken, '', 'alnum') === '1') {
-            return;
+        if (strtoupper($this->app->getInput()->getMethod()) !== 'POST') {
+            throw new \Joomla\CMS\Access\Exception\NotAllowed(Text::_('JINVALID_TOKEN'), 403);
         }
-        if ($input->post->get($formToken, '', 'alnum') === '1') {
-            return;
-        }
-
-        // Tier 2: same-origin check via Origin/Referer host. Browsers strip
-        // both on cross-origin POST so an attacker on another domain cannot
-        // forge them. This is a defence-in-depth fallback for the legitimate
-        // case where the session token rotated mid-page (e.g. Remember-Me
-        // re-auth) — without it the user gets an unrecoverable token error
-        // even though their submission is genuinely same-origin.
-        $server      = $input->server;
-        $siteHost    = parse_url(\Joomla\CMS\Uri\Uri::root(), PHP_URL_HOST) ?: '';
-        $origin      = (string) $server->get('HTTP_ORIGIN', '', 'string');
-        $referer     = (string) $server->get('HTTP_REFERER', '', 'string');
-        $originHost  = $origin  !== '' ? (parse_url($origin, PHP_URL_HOST)  ?: '') : '';
-        $refererHost = $referer !== '' ? (parse_url($referer, PHP_URL_HOST) ?: '') : '';
-
-        if ($siteHost !== '') {
-            if ($originHost !== '' && strcasecmp($originHost, $siteHost) === 0) {
-                \Joomla\CMS\Log\Log::add('com_removesampledata: token stale; Origin same-origin OK.', \Joomla\CMS\Log\Log::INFO, 'com_removesampledata');
-                return;
-            }
-            if ($refererHost !== '' && strcasecmp($refererHost, $siteHost) === 0) {
-                \Joomla\CMS\Log\Log::add('com_removesampledata: token stale; Referer same-origin OK.', \Joomla\CMS\Log\Log::INFO, 'com_removesampledata');
-                return;
-            }
-        }
-
-        // Both tiers failed — bounce back to the dashboard with a clean
-        // session-expired message. The diagnostic values are HTML-escaped
-        // because Joomla's flash-message renderer treats messages as HTML
-        // (it permits <br>, <strong>, etc.), and the Origin/Referer values
-        // are attacker-influenceable on a cross-origin CSRF attempt.
-        // The token prefix that earlier versions exposed for debugging has
-        // been dropped — leaking even six hex chars of the form token to a
-        // user-visible message is gratuitous.
-        $safeOrigin   = htmlspecialchars($originHost  !== '' ? $originHost  : '-', ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-        $safeReferer  = htmlspecialchars($refererHost !== '' ? $refererHost : '-', ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-        $safeExpected = htmlspecialchars($siteHost    !== '' ? $siteHost    : '-', ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-
-        $this->app->enqueueMessage(
-            \Joomla\CMS\Language\Text::_('JINVALID_TOKEN')
-                . ' [origin=' . $safeOrigin . ' | referer=' . $safeReferer . ' | expected=' . $safeExpected . ']',
-            'error'
-        );
-        $this->setRedirect(\Joomla\CMS\Router\Route::_('index.php?option=com_removesampledata&view=dashboard', false));
-        $this->redirect();
+        $this->checkToken('post');
     }
 
     public function run(): void
@@ -142,6 +86,9 @@ class RemoveController extends BaseController
         // for removal. Anything NOT ticked stays on the site.
         $toRemove = $input->get('remove', [], 'array');
 
+        // Everything below runs in one transaction: if any delete fails, the
+        // site is left exactly as it was rather than half cleaned.
+        $db->transactionStart();
         try {
             if ($kind === 'blog') {
                 $detector = new BlogDetector($db);
@@ -160,6 +107,19 @@ class RemoveController extends BaseController
                 $remover  = new MultilangRemover($db, $logger);
                 $counts   = $remover->remove($selected, $disableFilter, $restoreMenu);
             }
+            $db->transactionCommit();
+            // Rows were changed with plain SQL, so drop the cached plugin and
+            // module lists; otherwise a disabled Language Filter or a deleted
+            // module keeps working until the cache expires.
+            foreach (['com_plugins', 'com_modules', 'mod_menu', 'com_menus'] as $group) {
+                try {
+                    Factory::getContainer()->get(\Joomla\CMS\Cache\CacheControllerFactoryInterface::class)
+                        ->createCacheController('callback', ['defaultgroup' => $group, 'cachebase' => $this->app->get('cache_path', JPATH_CACHE)])
+                        ->clean($group);
+                } catch (\Throwable $ignored) {
+                    // A stale cache is not worth failing a finished removal for.
+                }
+            }
             $this->app->setUserState('com_removesampledata.last_run', [
                 'kind'   => $kind,
                 'run_id' => $logger->getRunId(),
@@ -167,13 +127,28 @@ class RemoveController extends BaseController
             ]);
             $this->setRedirect(Route::_('index.php?option=com_removesampledata&view=result', false));
         } catch (\Throwable $e) {
-            $logger->error('exception', $kind, '', 'Removal aborted with exception', $e->getMessage());
+            $rolledBack = true;
+            try {
+                $db->transactionRollback();
+            } catch (\Throwable $ignored) {
+                $rolledBack = false;
+            }
+            // Logged after the rollback so this entry is kept.
+            $logger->error(
+                'exception',
+                $kind,
+                '',
+                $rolledBack
+                    ? 'Removal stopped and rolled back; nothing was removed'
+                    : 'Removal stopped and could NOT be rolled back; it may be partly done. Restore your backup.',
+                $e->getMessage()
+            );
             // Escape the exception message before interpolating into a flash
             // message — Joomla renders messages as HTML, and exception
             // strings can carry attacker-influenced content via DB errors
             // echoing item titles.
             $safeMessage = htmlspecialchars($e->getMessage(), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-            $this->app->enqueueMessage(Text::sprintf('COM_REMOVESAMPLEDATA_ERROR_FAILED', $safeMessage), 'error');
+            $this->app->enqueueMessage(Text::sprintf($rolledBack ? 'COM_REMOVESAMPLEDATA_ERROR_FAILED' : 'COM_REMOVESAMPLEDATA_ERROR_FAILED_NO_ROLLBACK', $safeMessage), 'error');
             $this->setRedirect(Route::_('index.php?option=com_removesampledata&view=dashboard', false));
         }
     }

@@ -17,10 +17,13 @@ use Joomla\CMS\Toolbar\ToolbarHelper;
 class HtmlView extends BaseHtmlView
 {
     public array $summary = [];
+    public bool $canScan  = false;
 
     public function display($tpl = null)
     {
-        $this->summary = $this->getModel()->getSummary();
+        // The counts come from the same detection as the scan page.
+        $this->canScan = \Cybersalt\Component\Removesampledata\Administrator\Helper\PermissionHelper::canScan();
+        $this->summary = $this->canScan ? $this->getModel()->getSummary() : [];
 
         ToolbarHelper::title(Text::_('COM_REMOVESAMPLEDATA') . ' &mdash; ' . Text::_('COM_REMOVESAMPLEDATA_DASHBOARD'), 'trash');
 

@@ -44,72 +44,155 @@ class MultilangDetector
             ];
         }
 
-        return [
+        $menuItems = $this->findMenuItems($menuTypes);
+
+        // The plugin's per-language category is the one its language home
+        // page links to; only those (and the articles in them) are looked at.
+        $homeCatIds = [];
+        foreach ($menuItems as $item) {
+            if (!empty($item['home']) && empty($item['edited'])) {
+                parse_str((string) parse_url((string) ($item['link'] ?? ''), PHP_URL_QUERY), $vars);
+                if (($vars['view'] ?? '') === 'category' && (int) ($vars['id'] ?? 0) > 0) {
+                    $homeCatIds[] = (int) $vars['id'];
+                }
+            }
+        }
+
+        $result = [
             'menu_types'           => $menuTypes,
-            'menu_items'           => $this->findMenuItems(),
-            'modules'              => $this->findModules(array_column($menuTypes, 'menutype')),
-            'categories'           => $categories = $this->findCategories(),
+            'menu_items'           => $menuItems,
+            'modules'              => $this->findModules(array_column(array_filter($menuTypes, fn ($m) => empty($m['edited'])), 'menutype')),
+            'categories'           => $categories = $this->findCategories($homeCatIds),
             'articles'             => $this->findArticles(array_column($categories, 'id')),
             'associations'         => $this->findAssociationGroups(),
             'languagefilter'       => $this->getLanguageFilterStatus(),
             'main_menu_module'     => $this->getMainMenuModuleState(),
         ];
+
+        // A menu that keeps items keeps its menu module too.
+        $keptMenus = [];
+        foreach ($menuItems as $item) {
+            if (!empty($item['edited'])) {
+                $keptMenus[$item['menutype']] = true;
+            }
+        }
+        foreach (['menu_types', 'modules'] as $group) {
+            foreach ($result[$group] as &$item) {
+                if (isset($keptMenus[$item['menutype'] ?? ''])) {
+                    $item['edit_reasons'][] = 'menu-kept';
+                    $item['edited']         = true;
+                }
+            }
+            unset($item);
+        }
+        // The "Disable the Language Filter" switch starts on only when the
+        // scan found nothing but untouched sample data. If anything looks
+        // like the site's own multilingual setup, the admin decides.
+        $result['languagefilter']['suggest_disable'] = !empty($result['languagefilter']['enabled'])
+            && $this->summary($result)['edited'] === 0;
+        return $result;
     }
 
     public function summary(array $detected): array
     {
-        $count = 0;
+        $count  = 0;
+        $edited = 0;
         foreach (['menu_types', 'menu_items', 'modules', 'categories', 'articles'] as $k) {
-            $count += count($detected[$k] ?? []);
+            foreach ($detected[$k] ?? [] as $item) {
+                $count++;
+                if (!empty($item['edited'])) {
+                    $edited++;
+                }
+            }
         }
         if (!empty($detected['languagefilter']['enabled'])) {
             $count++;
         }
-        return ['total' => $count, 'edited' => 0];
+        return ['total' => $count, 'edited' => $edited];
+    }
+
+    /** Content language codes on this site, e.g. ['en-GB', 'fr-FR']. */
+    private function contentLanguages(): array
+    {
+        $query = $this->db->createQuery()
+            ->select($this->db->quoteName('lang_code'))
+            ->from($this->db->quoteName('#__languages'));
+        return array_values(array_filter(array_map('strval', $this->db->setQuery($query)->loadColumn() ?: [])));
     }
 
     private function findMenuTypes(): array
     {
+        // The plugin names each menu exactly "mainmenu-<lang code in lower
+        // case>" with the title "Main Menu (<lang code>)", one per content
+        // language. Any other "mainmenu-..." menu is the site's own.
+        $expected = [];
+        foreach ($this->contentLanguages() as $code) {
+            $expected[SampleDataInventory::MULTILANG_MENUTYPE_PREFIX . strtolower($code)] = 'Main Menu (' . $code . ')';
+        }
+        if (!$expected) {
+            return [];
+        }
         $query = $this->db->createQuery()
             ->select($this->db->quoteName(['id', 'menutype', 'title']))
             ->from($this->db->quoteName('#__menu_types'))
-            ->where($this->db->quoteName('menutype') . ' LIKE ' . $this->db->quote(SampleDataInventory::MULTILANG_MENUTYPE_PREFIX . '%'));
+            ->where($this->db->quoteName('menutype') . ' IN (' . implode(',', array_map([$this->db, 'quote'], array_keys($expected))) . ')');
 
         $rows = $this->db->setQuery($query)->loadObjectList() ?: [];
         $items = [];
         foreach ($rows as $row) {
+            if (!isset($expected[$row->menutype])) {
+                // The IN() match is case-insensitive in MySQL; the plugin's is not.
+                continue;
+            }
+            $reasons = $row->title === $expected[$row->menutype] ? [] : ['title-modified'];
             $items[] = [
                 'id'           => (int) $row->id,
                 'menutype'     => $row->menutype,
                 'title'        => $row->title,
-                'edited'       => false,
-                'edit_reasons' => [],
+                'edited'       => !empty($reasons),
+                'edit_reasons' => $reasons,
             ];
         }
         return $items;
     }
 
-    private function findMenuItems(): array
+    private function findMenuItems(array $menuTypes): array
     {
-        // Only consider items inside a menutype the multilang sample-data created.
-        // Plus: alias has to look like home-... / home_... or allcategories-... / allcategories_...
-        // — both belt and braces, to avoid sweeping up legitimate user menu items that
-        // happen to share a name.
-        $menuTypes = $this->findMenuTypes();
+        // The plugin puts exactly two items in each of its menus: the
+        // language's home page (alias "home_<lang>") and an "All categories"
+        // page (alias "allcategories_<lang>"). Anything else in the menu was
+        // added by the site and is flagged, and so is every item in a menu
+        // whose title has been changed.
         if (!$menuTypes) {
             return [];
         }
-        $menutypeNames = array_column($menuTypes, 'menutype');
+        $menuEdited = array_column($menuTypes, 'edited', 'menutype');
 
         $query = $this->db->createQuery()
-            ->select($this->db->quoteName(['id', 'menutype', 'title', 'alias', 'home', 'language']))
+            ->select($this->db->quoteName(['id', 'menutype', 'title', 'alias', 'home', 'language', 'link']))
             ->from($this->db->quoteName('#__menu'))
             ->where($this->db->quoteName('client_id') . ' = 0')
-            ->where($this->db->quoteName('menutype') . ' IN (' . implode(',', array_map([$this->db, 'quote'], $menutypeNames)) . ')');
+            ->where($this->db->quoteName('menutype') . ' IN (' . implode(',', array_map([$this->db, 'quote'], array_keys($menuEdited))) . ')');
 
         $rows = $this->db->setQuery($query)->loadObjectList() ?: [];
         $items = [];
         foreach ($rows as $row) {
+            $lc      = strtolower((string) $row->language);
+            $alias   = strtolower((string) $row->alias);
+            $reasons = [];
+            if (!empty($menuEdited[$row->menutype])) {
+                $reasons[] = 'menu-not-sample';
+            }
+            // The plugin passes "home_en-GB"; Joomla's alias filter turns
+            // that into "home-en-gb" unless Unicode aliases are on.
+            $sampleAliases = [];
+            foreach ([SampleDataInventory::MULTILANG_HOME_ALIAS_PREFIX, SampleDataInventory::MULTILANG_ALLCATS_ALIAS_PREFIX] as $prefix) {
+                $sampleAliases[] = $prefix . $lc;
+                $sampleAliases[] = rtrim($prefix, '_') . '-' . $lc;
+            }
+            if ($lc === '' || $lc === '*' || !in_array($alias, $sampleAliases, true)) {
+                $reasons[] = 'not-sample-item';
+            }
             $items[] = [
                 'id'           => (int) $row->id,
                 'title'        => $row->title,
@@ -117,8 +200,9 @@ class MultilangDetector
                 'menutype'     => $row->menutype,
                 'home'         => (int) $row->home,
                 'language'     => $row->language,
-                'edited'       => false,
-                'edit_reasons' => [],
+                'link'         => (string) $row->link,
+                'edited'       => !empty($reasons),
+                'edit_reasons' => $reasons,
             ];
         }
         return $items;
@@ -150,6 +234,9 @@ class MultilangDetector
                 if ($row->title !== 'Language Switcher') {
                     $reasons[] = 'title-modified';
                 }
+                if ($row->position !== SampleDataInventory::MULTILANG_LANGSWITCH_POSITION) {
+                    $reasons[] = 'not-sample-position';
+                }
             } else {
                 $params   = json_decode((string) $row->params, true) ?: [];
                 $menutype = (string) ($params['menutype'] ?? '');
@@ -168,6 +255,7 @@ class MultilangDetector
                 'position'     => $row->position,
                 'language'     => $row->language,
                 'kind'         => $kind,
+                'menutype'     => $kind === 'language-menu' ? $menutype : null,
                 'edited'       => !empty($reasons),
                 'edit_reasons' => $reasons,
             ];
@@ -175,56 +263,61 @@ class MultilangDetector
         return $items;
     }
 
-    private function findCategories(): array
+    /**
+     * Only the categories the plugin's language home pages link to are
+     * looked at. A category that has lost the plugin's " (xx-xx)" title or
+     * "-xx-xx" alias ending is flagged.
+     */
+    private function findCategories(array $homeCatIds): array
     {
-        // Multilang creates a per-language category whose alias ends with the
-        // lowercase language code, preceded by either '-' or '_' (depending on
-        // how stringURLSafe normalised the title).
+        $homeCatIds = array_values(array_unique(array_filter(array_map('intval', $homeCatIds))));
+        if (!$homeCatIds) {
+            return [];
+        }
         $query = $this->db->createQuery()
             ->select($this->db->quoteName(['id', 'title', 'alias', 'language']))
             ->from($this->db->quoteName('#__categories'))
             ->where($this->db->quoteName('extension') . ' = ' . $this->db->quote('com_content'))
-            ->where($this->db->quoteName('language') . ' <> ' . $this->db->quote('*'));
+            ->where($this->db->quoteName('id') . ' IN (' . implode(',', $homeCatIds) . ')');
 
         $rows = $this->db->setQuery($query)->loadObjectList() ?: [];
         $items = [];
         foreach ($rows as $row) {
-            if (!$this->aliasEndsWithLang((string) $row->alias, (string) $row->language)) {
-                continue;
-            }
-            // The plugin titles its category "<Category> (<lang>)".
-            if (!$this->titleEndsWithLang((string) $row->title, (string) $row->language)) {
-                continue;
-            }
+            $reasons = $this->aliasEndsWithLang((string) $row->alias, (string) $row->language)
+                && $this->titleEndsWithLang((string) $row->title, (string) $row->language) ? [] : ['title-modified'];
             $items[] = [
                 'id'           => (int) $row->id,
                 'title'        => $row->title,
                 'alias'        => $row->alias,
                 'language'     => $row->language,
-                'edited'       => false,
-                'edit_reasons' => [],
+                'edited'       => !empty($reasons),
+                'edit_reasons' => $reasons,
             ];
         }
         return $items;
     }
 
-    private function findArticles(array $sampleCatIds = []): array
+    /**
+     * The plugin puts one article in each per-language category. Every
+     * article in those categories is listed; one without the plugin's
+     * " (xx-xx)" title and "-xx-xx" alias ending is flagged.
+     */
+    private function findArticles(array $sampleCatIds): array
     {
+        $sampleCatIds = array_values(array_filter(array_map('intval', $sampleCatIds)));
+        if (!$sampleCatIds) {
+            return [];
+        }
         $query = $this->db->createQuery()
             ->select($this->db->quoteName(['id', 'title', 'alias', 'language', 'catid']))
             ->from($this->db->quoteName('#__content'))
-            ->where($this->db->quoteName('language') . ' <> ' . $this->db->quote('*'));
+            ->where($this->db->quoteName('catid') . ' IN (' . implode(',', $sampleCatIds) . ')');
 
         $rows = $this->db->setQuery($query)->loadObjectList() ?: [];
         $items = [];
         foreach ($rows as $row) {
-            if (!$this->aliasEndsWithLang((string) $row->alias, (string) $row->language)
-                || !$this->titleEndsWithLang((string) $row->title, (string) $row->language)) {
-                continue;
-            }
-            // The plugin files each sample article in its own per-language
-            // sample category.
-            $reasons = in_array((int) $row->catid, array_map('intval', $sampleCatIds), true) ? [] : ['outside-sample-category'];
+            $reasons = $this->aliasEndsWithLang((string) $row->alias, (string) $row->language)
+                && $this->titleEndsWithLang((string) $row->title, (string) $row->language) ? [] : ['title-modified'];
             $items[] = [
                 'id'           => (int) $row->id,
                 'title'        => $row->title,
@@ -284,24 +377,46 @@ class MultilangDetector
         ];
     }
 
+    /**
+     * The plugin unpublishes the menu module (position sidebar-right, all
+     * languages) that shows the menu holding the site's "All languages" home
+     * page. Only that module is offered for republishing.
+     */
     private function getMainMenuModuleState(): array
     {
+        $none = ['present' => false, 'published' => 0, 'id' => 0];
+
         $query = $this->db->createQuery()
-            ->select($this->db->quoteName(['id', 'title', 'published']))
+            ->select($this->db->quoteName('menutype'))
+            ->from($this->db->quoteName('#__menu'))
+            ->where($this->db->quoteName('client_id') . ' = 0')
+            ->where($this->db->quoteName('home') . ' = 1')
+            ->where($this->db->quoteName('language') . ' = ' . $this->db->quote('*'));
+        $homeMenutype = (string) $this->db->setQuery($query, 0, 1)->loadResult();
+        if ($homeMenutype === '') {
+            return $none;
+        }
+
+        $query = $this->db->createQuery()
+            ->select($this->db->quoteName(['id', 'title', 'published', 'params']))
             ->from($this->db->quoteName('#__modules'))
             ->where($this->db->quoteName('module') . ' = ' . $this->db->quote('mod_menu'))
             ->where($this->db->quoteName('client_id') . ' = 0')
             ->where($this->db->quoteName('language') . ' = ' . $this->db->quote('*'))
-            ->where($this->db->quoteName('position') . ' = ' . $this->db->quote(SampleDataInventory::MULTILANG_LANGSWITCH_POSITION));
-        $row = $this->db->setQuery($query)->loadObject();
-        if (!$row) {
-            return ['present' => false, 'published' => 0, 'id' => 0];
+            ->where($this->db->quoteName('position') . ' = ' . $this->db->quote(SampleDataInventory::MULTILANG_LANGSWITCH_POSITION))
+            ->order($this->db->quoteName('id'));
+        foreach ($this->db->setQuery($query)->loadObjectList() ?: [] as $row) {
+            $params = json_decode((string) $row->params, true) ?: [];
+            if ((string) ($params['menutype'] ?? '') !== $homeMenutype) {
+                continue;
+            }
+            return [
+                'present'   => true,
+                'published' => (int) $row->published,
+                'id'        => (int) $row->id,
+                'title'     => $row->title,
+            ];
         }
-        return [
-            'present'   => true,
-            'published' => (int) $row->published,
-            'id'        => (int) $row->id,
-            'title'     => $row->title,
-        ];
+        return $none;
     }
 }

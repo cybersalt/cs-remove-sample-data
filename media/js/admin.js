@@ -60,7 +60,7 @@
                         Joomla.replaceTokens(match[0]);
                     }
                 })
-                .catch(function () { /* best-effort — the server-side fallback in RemoveController will validate via same-origin Referer */ });
+                .catch(function () { /* best-effort — the form's own token is sent; if it has expired, Joomla shows its invalid-token notice */ });
         }
 
         let _modal = null;
@@ -94,7 +94,22 @@
             return allBoxes.filter(function (b) { return b.checked; }).length;
         }
 
+        // Stage and transition rows have a read-only box that mirrors their
+        // workflow's tick: they are removed with it, or kept with it.
+        function syncWorkflowChildren() {
+            allRows.forEach(function (row) {
+                if (row.dataset.type !== 'workflow') return;
+                const wfBox = row.querySelector('.rsd-remove');
+                if (!wfBox) return;
+                form.querySelectorAll('tr.rsd-row[data-workflow="' + row.dataset.workflow + '"]').forEach(function (child) {
+                    const box = child.querySelector('input[type=checkbox][disabled]');
+                    if (box) box.checked = wfBox.checked;
+                });
+            });
+        }
+
         function refreshCounts() {
+            syncWorkflowChildren();
             const n = tickedCount();
             if (countTop)    countTop.textContent    = n;
             if (countBottom) countBottom.textContent = n;

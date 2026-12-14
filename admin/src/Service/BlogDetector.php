@@ -51,8 +51,26 @@ class BlogDetector
         )));
 
         $categories = $this->findCategories($aliasMap['categories'], $titleMap['categories']);
-        $articles   = $this->findArticles($aliasMap['articles'], $titleMap['articles'], array_column($categories, 'id'));
         $menuTypes  = $this->findMenuTypes($titleMap['menu_types']);
+
+        // Titles such as "Blog", "Help", "About" or "Search" are common on
+        // real sites. Only look for sample data at all when the plugin's own
+        // anchors are still there: a "<0|1|2>..." sample menu type or an
+        // unedited top-level sample category. A site that never installed
+        // the sample data (or has already removed it) reports nothing.
+        $hasAnchor = array_filter($menuTypes, fn ($m) => empty($m['edited']))
+            || array_filter($categories, fn ($c) => empty($c['edited']));
+        if (!$hasAnchor) {
+            return array_fill_keys([
+                'articles', 'categories', 'tags', 'menu_items', 'menu_types', 'modules',
+                'field_groups', 'fields', 'workflows', 'workflow_stages', 'workflow_transitions',
+            ], []);
+        }
+
+        $articles  = $this->findArticles($aliasMap['articles'], $titleMap['articles'], $categories);
+        $pristine  = array_column(array_filter($articles, fn ($a) => empty($a['edited'])), 'id');
+        $fields    = $this->findFields($titleMap['field'], $pristine);
+        $workflows = $this->findWorkflows($titleMap['workflow']);
 
         $result = [
             'articles'             => $articles,
@@ -61,12 +79,81 @@ class BlogDetector
             'menu_items'           => $this->findMenuItems($aliasMap['menu_items'], $menuItemValidTitles),
             'menu_types'           => $menuTypes,
             'modules'              => $this->findModules(array_column($menuTypes, 'menutype')),
-            'field_groups'         => $this->findFieldGroups($titleMap['field_group']),
-            'fields'               => $this->findFields($titleMap['field']),
-            'workflows'            => $this->findWorkflows($titleMap['workflow']),
-            'workflow_stages'      => $this->findWorkflowStages($titleMap['workflow']),
-            'workflow_transitions' => $this->findWorkflowTransitions($titleMap['workflow']),
+            'field_groups'         => $this->findFieldGroups($titleMap['field_group'], $fields),
+            'fields'               => $fields,
+            'workflows'            => $workflows,
+            'workflow_stages'      => $this->findWorkflowChildren('#__workflow_stages', $workflows),
+            'workflow_transitions' => $this->findWorkflowChildren('#__workflow_transitions', $workflows),
         ];
+
+        return $this->flagWhatKeptMenuItemsNeed($result);
+    }
+
+    /**
+     * Menu items that stay (the site's own, or flagged sample items) keep
+     * what they need: the article or category they link to, and their menu
+     * with the module that shows it.
+     */
+    private function flagWhatKeptMenuItemsNeed(array $result): array
+    {
+        $flag = function (array &$item, string $reason): void {
+            if (!in_array($reason, $item['edit_reasons'] ?? [], true)) {
+                $item['edit_reasons'][] = $reason;
+            }
+            $item['edited'] = true;
+        };
+
+        $pristineItemIds = array_column(array_filter($result['menu_items'], fn ($i) => empty($i['edited'])), 'id');
+        $linked          = RelatedRowsCleaner::linkedContentIds($this->db, $pristineItemIds);
+        foreach (['articles' => 'article', 'categories' => 'category'] as $group => $view) {
+            foreach ($result[$group] as &$item) {
+                if (isset($linked[$view][(int) $item['id']])) {
+                    $flag($item, 'linked-from-kept-menu-item');
+                }
+            }
+            unset($item);
+        }
+
+        $keptMenus = [];
+        foreach ($result['menu_items'] as $item) {
+            if (!empty($item['edited'])) {
+                $keptMenus[$item['menutype']] = true;
+            }
+        }
+        // A menu shown by a menu module that stays (the site's own, or a
+        // flagged sample one) stays too.
+        $shownByKept       = [];
+        $pristineModuleIds = array_flip(array_column(array_filter($result['modules'], fn ($m) => empty($m['edited'])), 'id'));
+        $query = $this->db->createQuery()
+            ->select($this->db->quoteName(['id', 'params']))
+            ->from($this->db->quoteName('#__modules'))
+            ->where($this->db->quoteName('module') . ' = ' . $this->db->quote('mod_menu'))
+            ->where($this->db->quoteName('client_id') . ' = 0')
+            ->where($this->db->quoteName('published') . ' >= 0');
+        foreach ($this->db->setQuery($query)->loadObjectList() ?: [] as $row) {
+            if (!isset($pristineModuleIds[(int) $row->id])) {
+                $menutype = (string) ((json_decode((string) $row->params, true) ?: [])['menutype'] ?? '');
+                $shownByKept[$menutype] = true;
+            }
+        }
+        foreach ($result['menu_types'] as &$item) {
+            if (isset($shownByKept[$item['menutype']])) {
+                $flag($item, 'shown-by-kept-module');
+            }
+        }
+        unset($item);
+        foreach ($result['menu_types'] as &$item) {
+            if (isset($keptMenus[$item['menutype']])) {
+                $flag($item, 'menu-kept');
+            }
+        }
+        unset($item);
+        foreach ($result['modules'] as &$item) {
+            if (($item['module'] ?? '') === 'mod_menu' && isset($keptMenus[$item['menutype'] ?? ''])) {
+                $flag($item, 'menu-kept');
+            }
+        }
+        unset($item);
 
         return $result;
     }
@@ -304,12 +391,20 @@ class BlogDetector
         return $lang;
     }
 
-    private function findArticles(array $aliases, array $titles, array $sampleCatIds = []): array
+    private function findArticles(array $aliases, array $titles, array $categories = []): array
     {
         if (!$aliases && !$titles) {
             return [];
         }
-        $sampleCatSet = array_flip(array_map('intval', $sampleCatIds));
+        // Only unedited, top-level sample categories count: a site's own
+        // "Blog" or "Help" category inside another one, or one with a changed
+        // title, says nothing about the articles in it.
+        $sampleCatCreated = [];
+        foreach ($categories as $cat) {
+            if (empty($cat['edited'])) {
+                $sampleCatCreated[(int) $cat['id']] = (string) ($cat['created_time'] ?? '');
+            }
+        }
         $query = $this->db->createQuery()
             ->select($this->db->quoteName(['id', 'title', 'alias', 'catid', 'created', 'modified']))
             ->from($this->db->quoteName('#__content'));
@@ -336,8 +431,12 @@ class BlogDetector
             // four categories. An article with a sample-looking title or
             // alias (e.g. "About") that lives anywhere else is far more
             // likely to be the site's own content.
-            if (!isset($sampleCatSet[(int) $row->catid])) {
+            if (!isset($sampleCatCreated[(int) $row->catid])) {
                 $editReasons[] = 'outside-sample-category';
+            } elseif ($this->secondsApart((string) $row->created, $sampleCatCreated[(int) $row->catid]) > 3600) {
+                // The plugin creates its categories and articles within
+                // seconds of each other.
+                $editReasons[] = 'created-apart-from-sample';
             }
 
             $items[] = [
@@ -372,6 +471,16 @@ class BlogDetector
             }
         }
         return $reasons;
+    }
+
+    private function secondsApart(string $a, string $b): int
+    {
+        $ta = strtotime($a);
+        $tb = strtotime($b);
+        if ($ta === false || $tb === false || $a === '' || $b === '') {
+            return 0;
+        }
+        return abs($ta - $tb);
     }
 
     private function findCategories(array $aliases, array $titles): array
@@ -410,6 +519,7 @@ class BlogDetector
                 'id'           => (int) $row->id,
                 'title'        => $row->title,
                 'alias'        => $row->alias,
+                'created_time' => (string) $row->created_time,
                 'edited'       => !empty($reasons),
                 'edit_reasons' => $reasons,
             ];
@@ -568,7 +678,7 @@ class BlogDetector
         }
 
         $query = $this->db->createQuery()
-            ->select($this->db->quoteName(['id', 'menutype', 'title', 'alias']))
+            ->select($this->db->quoteName(['id', 'menutype', 'title', 'alias', 'home']))
             ->from($this->db->quoteName('#__menu'))
             ->where($this->db->quoteName('client_id') . ' = 0')
             ->where($this->db->quoteName('menutype') . ' IN (' . implode(',', array_map([$this->db, 'quote'], $menutypeNames)) . ')');
@@ -583,14 +693,20 @@ class BlogDetector
             if ($row->title === $row->menutype) {
                 continue;
             }
-            $expectedTitle = isset($titleSet[$row->title]);
+            $reasons = isset($titleSet[$row->title]) ? [] : ['title-modified'];
+            // The plugin never makes any of its items the home page. If the
+            // site has, removing it would leave the site without one.
+            if ((int) $row->home === 1) {
+                $reasons[] = 'home-page';
+            }
             $items[] = [
                 'id'           => (int) $row->id,
                 'title'        => $row->title,
                 'alias'        => $row->alias,
                 'menutype'     => $row->menutype,
-                'edited'       => !$expectedTitle,
-                'edit_reasons' => !$expectedTitle ? ['title-modified'] : [],
+                'home'         => (int) $row->home,
+                'edited'       => !empty($reasons),
+                'edit_reasons' => $reasons,
             ];
         }
         return $items;
@@ -624,18 +740,18 @@ class BlogDetector
      * sample data used mod_articles_archive / _latest / _category).
      */
     private const BLOG_MODULE_SPECS = [
-        0  => [['mod_menu'], 0],
-        1  => [['mod_menu'], 0],
-        2  => [['mod_syndicate'], 0],
-        3  => [['mod_articles', 'mod_articles_archive'], 0],
-        4  => [['mod_articles', 'mod_articles_latest', 'mod_articles_category'], 0],
-        5  => [['mod_articles', 'mod_articles_category', 'mod_articles_latest'], 0],
-        6  => [['mod_menu'], 0],
-        7  => [['mod_finder', 'mod_search'], 0],
-        8  => [['mod_custom'], 0],
-        9  => [['mod_tags_popular'], 0],
-        10 => [['mod_tags_similar'], 0],
-        11 => [['mod_stats_admin'], 1],
+        0  => [['mod_menu'], 0, 'menu'],
+        1  => [['mod_menu'], 0, 'sidebar-right'],
+        2  => [['mod_syndicate'], 0, 'sidebar-right'],
+        3  => [['mod_articles', 'mod_articles_archive'], 0, 'sidebar-right'],
+        4  => [['mod_articles', 'mod_articles_latest', 'mod_articles_category'], 0, 'top-a'],
+        5  => [['mod_articles', 'mod_articles_category', 'mod_articles_latest'], 0, 'bottom-b'],
+        6  => [['mod_menu'], 0, 'footer'],
+        7  => [['mod_finder', 'mod_search'], 0, 'search'],
+        8  => [['mod_custom'], 0, 'banner'],
+        9  => [['mod_tags_popular'], 0, 'bottom-b'],
+        10 => [['mod_tags_similar'], 0, 'bottom-b'],
+        11 => [['mod_stats_admin'], 1, 'cpanel'],
     ];
 
     private function findModules(array $sampleMenutypes): array
@@ -670,17 +786,24 @@ class BlogDetector
         $sampleMenutypeSet = array_flip($sampleMenutypes);
         $items = [];
         foreach ($rows as $row) {
-            $match = false;
-            foreach ($specs[$row->title] ?? [] as [$types, $client]) {
+            $match     = false;
+            $positions = [];
+            foreach ($specs[$row->title] ?? [] as [$types, $client, $position]) {
                 if (in_array($row->module, $types, true) && (int) $row->client_id === $client) {
-                    $match = true;
-                    break;
+                    $match       = true;
+                    $positions[] = $position;
                 }
             }
             if (!$match) {
                 continue;
             }
-            $reasons = [];
+            $reasons  = [];
+            $menutype = null;
+            // The plugin puts each module in a fixed template position. A
+            // matching module anywhere else is most likely the site's own.
+            if (!in_array((string) $row->position, $positions, true)) {
+                $reasons[] = 'not-sample-position';
+            }
             // A sample menu module shows one of the sample menus. If it now
             // shows a different menu, the site has repurposed it.
             if ($row->module === 'mod_menu') {
@@ -695,6 +818,7 @@ class BlogDetector
                 'title'        => $row->title,
                 'module'       => $row->module,
                 'position'     => $row->position,
+                'menutype'     => $row->module === 'mod_menu' ? $menutype : null,
                 'client_id'    => (int) $row->client_id,
                 'edited'       => !empty($reasons),
                 'edit_reasons' => $reasons,
@@ -703,7 +827,12 @@ class BlogDetector
         return $items;
     }
 
-    private function findFieldGroups(array $titles): array
+
+    /**
+     * A sample field group that now also holds the site's own fields (or a
+     * sample field that is flagged) is flagged too.
+     */
+    private function findFieldGroups(array $titles, array $sampleFields): array
     {
         if (!$titles) {
             return [];
@@ -715,17 +844,39 @@ class BlogDetector
             ->where($this->db->quoteName('title') . ' IN (' . implode(',', array_map([$this->db, 'quote'], $titles)) . ')');
 
         $rows = $this->db->setQuery($query)->loadObjectList() ?: [];
+        if (!$rows) {
+            return [];
+        }
+        $pristineFieldIds = array_map('intval', array_column(array_filter($sampleFields, fn ($f) => empty($f['edited'])), 'id'));
+
+        $query = $this->db->createQuery()
+            ->select([$this->db->quoteName('group_id'), 'COUNT(*) AS ' . $this->db->quoteName('n')])
+            ->from($this->db->quoteName('#__fields'))
+            ->where($this->db->quoteName('group_id') . ' IN (' . implode(',', array_map(fn ($r) => (int) $r->id, $rows)) . ')')
+            ->group($this->db->quoteName('group_id'));
+        if ($pristineFieldIds) {
+            $query->where($this->db->quoteName('id') . ' NOT IN (' . implode(',', $pristineFieldIds) . ')');
+        }
+        $otherFields = $this->db->setQuery($query)->loadAssocList('group_id', 'n') ?: [];
+
         $items = [];
         foreach ($rows as $row) {
+            $reasons = !empty($otherFields[$row->id]) ? ['contains-other-fields'] : [];
             $items[] = [
-                'id'    => (int) $row->id,
-                'title' => $row->title,
+                'id'           => (int) $row->id,
+                'title'        => $row->title,
+                'edited'       => !empty($reasons),
+                'edit_reasons' => $reasons,
             ];
         }
         return $items;
     }
 
-    private function findFields(array $titles): array
+    /**
+     * Deleting a field deletes its value on every article. A sample field
+     * that the site has filled in on its own articles is flagged.
+     */
+    private function findFields(array $titles, array $pristineArticleIds): array
     {
         if (!$titles) {
             return [];
@@ -737,24 +888,46 @@ class BlogDetector
             ->where($this->db->quoteName('title') . ' IN (' . implode(',', array_map([$this->db, 'quote'], $titles)) . ')');
 
         $rows = $this->db->setQuery($query)->loadObjectList() ?: [];
+        if (!$rows) {
+            return [];
+        }
+
+        $query = $this->db->createQuery()
+            ->select([$this->db->quoteName('field_id'), 'COUNT(*) AS ' . $this->db->quoteName('n')])
+            ->from($this->db->quoteName('#__fields_values'))
+            ->where($this->db->quoteName('field_id') . ' IN (' . implode(',', array_map(fn ($r) => (int) $r->id, $rows)) . ')')
+            ->group($this->db->quoteName('field_id'));
+        if ($pristineArticleIds) {
+            $query->where($this->db->quoteName('item_id') . ' NOT IN ('
+                . implode(',', array_map(fn ($i) => $this->db->quote((string) (int) $i), $pristineArticleIds)) . ')');
+        }
+        $otherValues = $this->db->setQuery($query)->loadAssocList('field_id', 'n') ?: [];
+
         $items = [];
         foreach ($rows as $row) {
+            $reasons = !empty($otherValues[$row->id]) ? ['has-values-on-other-content'] : [];
             $items[] = [
-                'id'    => (int) $row->id,
-                'title' => $row->title,
-                'name'  => $row->name,
+                'id'           => (int) $row->id,
+                'title'        => $row->title,
+                'name'         => $row->name,
+                'edited'       => !empty($reasons),
+                'edit_reasons' => $reasons,
             ];
         }
         return $items;
     }
 
+    /**
+     * The plugin never makes its workflow the site default. If the site has,
+     * removing it would leave article editing without a default workflow.
+     */
     private function findWorkflows(array $titles): array
     {
         if (!$titles) {
             return [];
         }
         $query = $this->db->createQuery()
-            ->select($this->db->quoteName(['id', 'title']))
+            ->select($this->db->quoteName(['id', 'title', 'default']))
             ->from($this->db->quoteName('#__workflows'))
             ->where($this->db->quoteName('extension') . ' = ' . $this->db->quote('com_content.article'))
             ->where($this->db->quoteName('title') . ' IN (' . implode(',', array_map([$this->db, 'quote'], $titles)) . ')');
@@ -762,47 +935,45 @@ class BlogDetector
         $rows = $this->db->setQuery($query)->loadObjectList() ?: [];
         $items = [];
         foreach ($rows as $row) {
-            $items[] = ['id' => (int) $row->id, 'title' => $row->title];
+            $reasons = (int) $row->default === 1 ? ['site-default-workflow'] : [];
+            $items[] = [
+                'id'           => (int) $row->id,
+                'title'        => $row->title,
+                'edited'       => !empty($reasons),
+                'edit_reasons' => $reasons,
+            ];
         }
         return $items;
     }
 
-    private function findWorkflowStages(array $workflowTitles): array
+    /**
+     * Stages and transitions go with their workflow: they are listed for
+     * information and share its Edited state (the remover deletes them only
+     * together with the workflow).
+     */
+    private function findWorkflowChildren(string $table, array $workflows): array
     {
-        $workflows = $this->findWorkflows($workflowTitles);
         if (!$workflows) {
             return [];
         }
-        $ids = array_column($workflows, 'id');
+        $byId = array_column($workflows, null, 'id');
         $query = $this->db->createQuery()
             ->select($this->db->quoteName(['id', 'workflow_id', 'title']))
-            ->from($this->db->quoteName('#__workflow_stages'))
-            ->where($this->db->quoteName('workflow_id') . ' IN (' . implode(',', array_map('intval', $ids)) . ')');
+            ->from($this->db->quoteName($table))
+            ->where($this->db->quoteName('workflow_id') . ' IN (' . implode(',', array_map('intval', array_keys($byId))) . ')');
 
         $rows = $this->db->setQuery($query)->loadObjectList() ?: [];
         $items = [];
         foreach ($rows as $row) {
-            $items[] = ['id' => (int) $row->id, 'workflow_id' => (int) $row->workflow_id, 'title' => $row->title];
-        }
-        return $items;
-    }
-
-    private function findWorkflowTransitions(array $workflowTitles): array
-    {
-        $workflows = $this->findWorkflows($workflowTitles);
-        if (!$workflows) {
-            return [];
-        }
-        $ids = array_column($workflows, 'id');
-        $query = $this->db->createQuery()
-            ->select($this->db->quoteName(['id', 'workflow_id', 'title']))
-            ->from($this->db->quoteName('#__workflow_transitions'))
-            ->where($this->db->quoteName('workflow_id') . ' IN (' . implode(',', array_map('intval', $ids)) . ')');
-
-        $rows = $this->db->setQuery($query)->loadObjectList() ?: [];
-        $items = [];
-        foreach ($rows as $row) {
-            $items[] = ['id' => (int) $row->id, 'workflow_id' => (int) $row->workflow_id, 'title' => $row->title];
+            $parent  = $byId[(int) $row->workflow_id] ?? [];
+            $reasons = !empty($parent['edited']) ? ['workflow-kept'] : [];
+            $items[] = [
+                'id'           => (int) $row->id,
+                'workflow_id'  => (int) $row->workflow_id,
+                'title'        => $row->title,
+                'edited'       => !empty($reasons),
+                'edit_reasons' => $reasons,
+            ];
         }
         return $items;
     }

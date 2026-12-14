@@ -53,10 +53,12 @@ $token   = Session::getFormToken();
         <span class="icon-download" aria-hidden="true"></span>
         <?php echo Text::_('COM_REMOVESAMPLEDATA_LOG_DOWNLOAD'); ?>
     </a>
+    <?php if (\Joomla\CMS\Factory::getApplication()->getIdentity()->authorise('core.admin', 'com_removesampledata')) : ?>
     <button type="button" class="btn btn-danger" data-bs-toggle="modal" data-bs-target="#rsd-clear-modal">
         <span class="icon-trash" aria-hidden="true"></span>
         <?php echo Text::_('COM_REMOVESAMPLEDATA_LOG_CLEAR_ALL'); ?>
     </button>
+    <?php endif; ?>
 </div>
 
 <div class="input-group mb-2">

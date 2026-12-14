@@ -63,7 +63,7 @@ class ActionLogger
         $act        = $action;
         $iType      = $itemType;
         $iId        = $itemId;
-        $iLabel     = substr($itemLabel, 0, 255);
+        $iLabel     = mb_substr($itemLabel, 0, 255);
         $detailStr  = is_string($detail) ? $detail : (string) json_encode($detail);
 
         // Safety net: never let a logging failure bubble up and abort the

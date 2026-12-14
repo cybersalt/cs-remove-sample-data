@@ -32,6 +32,24 @@ class PermissionHelper
         }
     }
 
+    public static function canScan(): bool
+    {
+        $user = Factory::getApplication()->getIdentity();
+        return $user
+            && $user->authorise('core.manage', 'com_removesampledata')
+            && ($user->authorise('removesampledata.scan', 'com_removesampledata')
+                || $user->authorise('core.admin', 'com_removesampledata'));
+    }
+
+    public static function requireAdmin(): void
+    {
+        self::requireManage();
+        $user = Factory::getApplication()->getIdentity();
+        if (!$user->authorise('core.admin', 'com_removesampledata')) {
+            throw new \Joomla\CMS\Access\Exception\NotAllowed(Text::_('JERROR_ALERTNOAUTHOR'), 403);
+        }
+    }
+
     public static function requireRemove(): void
     {
         self::requireManage();

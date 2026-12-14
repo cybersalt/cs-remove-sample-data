@@ -20,7 +20,9 @@ class LogController extends BaseController
 {
     public function clear(): void
     {
-        PermissionHelper::requireManage();
+        // Emptying the log erases the record of what was removed, so it takes
+        // more than access to the component.
+        PermissionHelper::requireAdmin();
         $this->checkToken();
         $db = Factory::getContainer()->get(DatabaseInterface::class);
         $db->setQuery('TRUNCATE TABLE ' . $db->quoteName('#__removesampledata_log'))->execute();
@@ -57,13 +59,15 @@ class LogController extends BaseController
             return $s;
         };
 
+        // The escape character is given explicitly: leaving it out is
+        // deprecated on PHP 8.4, and the notice could end up in the file.
         if ($rows) {
-            fputcsv($out, array_map($sanitize, array_keys($rows[0])));
+            fputcsv($out, array_map($sanitize, array_keys($rows[0])), ',', '"', '');
             foreach ($rows as $row) {
-                fputcsv($out, array_map($sanitize, $row));
+                fputcsv($out, array_map($sanitize, $row), ',', '"', '');
             }
         } else {
-            fputcsv($out, ['id', 'created', 'user_id', 'run_id', 'run_kind', 'level', 'action', 'item_type', 'item_id', 'item_label', 'detail']);
+            fputcsv($out, ['id', 'created', 'user_id', 'run_id', 'run_kind', 'level', 'action', 'item_type', 'item_id', 'item_label', 'detail'], ',', '"', '');
         }
         fclose($out);
         $this->app->close();

@@ -33,6 +33,10 @@ class HtmlView extends BaseHtmlView
 
         $this->detected = $this->getModel()->getDetected($this->kind);
 
+        Text::script('COM_REMOVESAMPLEDATA_JS_NOTHING_TO_DELETE');
+        Text::script('COM_REMOVESAMPLEDATA_EDITED_WARNING_N');
+        Text::script('COM_REMOVESAMPLEDATA_CONFIRM_BODY');
+
         $titleKey = $this->kind === 'multilang'
             ? 'COM_REMOVESAMPLEDATA_SCAN_MULTILANG_TITLE'
             : 'COM_REMOVESAMPLEDATA_SCAN_BLOG_TITLE';
